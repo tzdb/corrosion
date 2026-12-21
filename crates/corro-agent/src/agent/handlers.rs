@@ -1179,22 +1179,39 @@ pub async fn handle_sync(
 
         let mut rng = StdRng::from_os_rng();
 
-        let mut choices = candidates
+        // Always prioritize live peers from whom we are actively missing versions
+        // (e.g. after POST /v1/interest reopens filtered history on a 100-node cluster)
+        // before random sampling, so backfill does not wait O(N) random rounds to hit
+        // the author/holder peer.
+        let (mut needed_candidates, other_candidates): (Vec<_>, Vec<_>) = candidates
             .into_iter()
-            .choose_multiple(&mut rng, desired_count * 2);
+            .partition(|c| sync_state.need_len_for_actor(&c.0) > 0);
 
-        choices.sort_by(|a, b| {
-            // most missing actors first
+        needed_candidates.sort_by(|a, b| {
             sync_state
                 .need_len_for_actor(&b.0)
                 .cmp(&sync_state.need_len_for_actor(&a.0))
-                // if equal, look at last sync time
                 .then_with(|| a.3.cmp(&b.3))
-                // if equal, look at proximity (via `ring`)
                 .then_with(|| a.1.cmp(&b.1))
         });
 
-        choices.truncate(desired_count);
+        let mut choices = Vec::with_capacity(desired_count);
+        for c in needed_candidates.into_iter().take(desired_count) {
+            choices.push(c);
+        }
+        if choices.len() < desired_count && !other_candidates.is_empty() {
+            let remaining = desired_count - choices.len();
+            let mut sampled = other_candidates
+                .into_iter()
+                .choose_multiple(&mut rng, remaining * 2);
+            sampled.sort_by(|a, b| {
+                a.3.cmp(&b.3)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            sampled.truncate(remaining);
+            choices.extend(sampled);
+        }
+
         choices
             .into_iter()
             .map(|(actor_id, _, addr, _)| (actor_id, addr))
