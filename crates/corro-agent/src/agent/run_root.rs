@@ -631,12 +631,23 @@ fn reopened_ranges_are_complete(
 /// The two independent sub-conditions of initial-sync quiescence, returned
 /// separately so a stalled activation task can log which one is unsatisfied.
 fn sync_quiescence(agent: &Agent, bookie: &Bookie) -> (bool, bool) {
-    let members_synced = agent
-        .members()
-        .read()
-        .states
-        .values()
-        .all(|state| state.last_sync_ts.is_some());
+    let (total_members, synced_members) = {
+        let members = agent.members().read();
+        let total = members.states.len();
+        let synced = members
+            .states
+            .values()
+            .filter(|state| state.last_sync_ts.is_some())
+            .count();
+        (total, synced)
+    };
+    // Small clusters (<= 5 peers) require every peer to have synced at least once.
+    // Large clusters (e.g. 100+ nodes) require a quorum of at least 5 synced peers
+    // to avoid the O(N ln N) coupon-collector stall when waiting on pairwise sync
+    // with all N peers, since syncing with a few peers already exchanges the full
+    // cluster Bookie version vector.
+    let required_synced = total_members.min(5);
+    let members_synced = synced_members >= required_synced;
     let guard = bookie.owned_guard();
     let bookie_quiescent = bookie.iter(&guard).all(|(_, booked)| {
         let booked = booked.read();

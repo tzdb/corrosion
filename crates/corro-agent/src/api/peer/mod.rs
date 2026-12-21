@@ -536,7 +536,7 @@ fn handle_need(
             // now process the last unprocessed in case we have partials
             for versions in unprocessed {
                 for version in CrsqlDbVersionRange::from(versions) {
-                    let (in_gaps, buffered): (bool, bool) = tx
+                    let (in_gaps, buffered, self_filtered): (bool, bool, bool) = tx
                         .prepare_cached(
                             "
                         SELECT
@@ -551,18 +551,28 @@ fn handle_need(
                                 FROM __corro_buffered_changes
                                     WHERE site_id = :actor_id
                                       AND db_version = :version
-                            ) AS buffered",
+                            ) AS buffered,
+                            EXISTS(
+                                SELECT 1
+                                FROM __corro_filtered_version_ranges
+                                    WHERE actor_id = :actor_id
+                                      AND :version BETWEEN start AND end
+                            ) AS self_filtered",
                         )?
                         .query_row(
                             named_params! {
                                 ":actor_id": actor_id,
                                 ":version": version
                             },
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )?;
 
                     if !buffered {
-                        if !in_gaps {
+                        // Never serve Changeset::Empty for versions that THIS node locally
+                        // filtered out under its own narrow interest — otherwise a non-holder
+                        // (e.g. control node) poisons peers trying to backfill after expanding
+                        // their interest.
+                        if !in_gaps && !self_filtered {
                             // this is an empty!
                             empties.insert(version..=version);
                         }
@@ -688,7 +698,7 @@ fn handle_need(
                 None => {
                     trace!(%version, ?seqs, "no rows in crsql_changes, checking partials and gaps...");
 
-                    let (in_gaps, buffered): (bool, bool) = tx
+                    let (in_gaps, buffered, self_filtered): (bool, bool, bool) = tx
                         .prepare_cached(
                             "
                         SELECT
@@ -703,17 +713,23 @@ fn handle_need(
                                 FROM __corro_buffered_changes
                                     WHERE site_id = :actor_id
                                       AND db_version = :version
-                            ) AS buffered",
+                            ) AS buffered,
+                            EXISTS(
+                                SELECT 1
+                                FROM __corro_filtered_version_ranges
+                                    WHERE actor_id = :actor_id
+                                      AND :version BETWEEN start AND end
+                            ) AS self_filtered",
                         )?
                         .query_row(
                             named_params! {
                                 ":actor_id": actor_id,
                                 ":version": version
                             },
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )?;
 
-                    if !buffered && !in_gaps {
+                    if !buffered && !in_gaps && !self_filtered {
                         // this is an empty!
                         empties.insert(version..=version);
                     }
@@ -1135,6 +1151,7 @@ pub async fn parallel_sync(
                     let (mut tx, rx) = transport.open_bi(*addr).await?;
                     let mut read = FramedRead::new(rx, LengthDelimitedCodec::builder().max_frame_length(100 * 1_024 * 1_024).new_codec());
 
+                    let observation_started = std::time::Instant::now();
                     encode_write_bipayload_msg(
                         &mut codec,
                         &mut encode_buf,
@@ -1183,6 +1200,10 @@ pub async fn parallel_sync(
                         None => return Err(SyncRecvError::UnexpectedEndOfStream.into()),
                     }
                     trace!(%actor_id, self_actor_id = %agent.actor_id(), "read clock payload");
+
+                    agent.sync_observations().write().insert(actor_id, corro_types::sync::SyncObservation {
+                        observed_at: observation_started, addr: *addr, state: their_sync_state.clone(),
+                    });
 
                     counter!("corro.sync.client.member", "traffic" => "sync").increment(1);
 
@@ -1646,9 +1667,15 @@ pub async fn serve_sync(
     // 发起方(拉取方)声明的 interest → 版本级过滤的依据。None=全量(上游行为)。
     let their_interest = interest_set(&their_interest);
     tokio::spawn(
-        process_sync(agent.pool().clone(), bookie.clone(), tx, rx_need, their_interest)
-            .instrument(info_span!("process_sync"))
-            .inspect_err(|e| error!("could not process sync request: {e}")),
+        process_sync(
+            agent.pool().clone(),
+            bookie.clone(),
+            tx,
+            rx_need,
+            their_interest,
+        )
+        .instrument(info_span!("process_sync"))
+        .inspect_err(|e| error!("could not process sync request: {e}")),
     );
 
     let (send_res, recv_res) = tokio::join!(
