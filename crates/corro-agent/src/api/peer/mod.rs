@@ -536,7 +536,7 @@ fn handle_need(
             // now process the last unprocessed in case we have partials
             for versions in unprocessed {
                 for version in CrsqlDbVersionRange::from(versions) {
-                    let (in_gaps, buffered): (bool, bool) = tx
+                    let (in_gaps, buffered, self_filtered): (bool, bool, bool) = tx
                         .prepare_cached(
                             "
                         SELECT
@@ -551,18 +551,28 @@ fn handle_need(
                                 FROM __corro_buffered_changes
                                     WHERE site_id = :actor_id
                                       AND db_version = :version
-                            ) AS buffered",
+                            ) AS buffered,
+                            EXISTS(
+                                SELECT 1
+                                FROM __corro_filtered_version_ranges
+                                    WHERE actor_id = :actor_id
+                                      AND :version BETWEEN start AND end
+                            ) AS self_filtered",
                         )?
                         .query_row(
                             named_params! {
                                 ":actor_id": actor_id,
                                 ":version": version
                             },
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )?;
 
                     if !buffered {
-                        if !in_gaps {
+                        // Never serve Changeset::Empty for versions that THIS node locally
+                        // filtered out under its own narrow interest — otherwise a non-holder
+                        // (e.g. control node) poisons peers trying to backfill after expanding
+                        // their interest.
+                        if !in_gaps && !self_filtered {
                             // this is an empty!
                             empties.insert(version..=version);
                         }
@@ -688,7 +698,7 @@ fn handle_need(
                 None => {
                     trace!(%version, ?seqs, "no rows in crsql_changes, checking partials and gaps...");
 
-                    let (in_gaps, buffered): (bool, bool) = tx
+                    let (in_gaps, buffered, self_filtered): (bool, bool, bool) = tx
                         .prepare_cached(
                             "
                         SELECT
@@ -703,17 +713,23 @@ fn handle_need(
                                 FROM __corro_buffered_changes
                                     WHERE site_id = :actor_id
                                       AND db_version = :version
-                            ) AS buffered",
+                            ) AS buffered,
+                            EXISTS(
+                                SELECT 1
+                                FROM __corro_filtered_version_ranges
+                                    WHERE actor_id = :actor_id
+                                      AND :version BETWEEN start AND end
+                            ) AS self_filtered",
                         )?
                         .query_row(
                             named_params! {
                                 ":actor_id": actor_id,
                                 ":version": version
                             },
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )?;
 
-                    if !buffered && !in_gaps {
+                    if !buffered && !in_gaps && !self_filtered {
                         // this is an empty!
                         empties.insert(version..=version);
                     }
